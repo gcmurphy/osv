@@ -62,11 +62,20 @@ pub enum Request {
     PackageQuery { version: Version, package: Package },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-enum Response {
-    Vulnerabilities { vulns: Vec<Vulnerability> },
-    NoResult(serde_json::Value),
+/// A request for one page of the results.
+#[derive(Debug, Serialize)]
+struct PageRequest<'a> {
+    #[serde(flatten)]
+    request: &'a Request,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Response {
+    #[serde(default)]
+    vulns: Vec<Vulnerability>,
+    next_page_token: Option<String>,
 }
 
 /// ApiError is the common error type when a request is rejected
@@ -134,14 +143,19 @@ impl From<reqwest::Error> for ApiError {
 ///
 pub async fn query(q: &Request) -> Result<Option<Vec<Vulnerability>>, ApiError> {
     let client = reqwest::Client::new();
-    let res = client
-        .post("https://api.osv.dev/v1/query")
-        .json(q)
-        .send()
-        .await?;
-
-    match res.status() {
-        StatusCode::NOT_FOUND => {
+    let mut vulns = Vec::new();
+    let mut page_token = None;
+    loop {
+        let request = PageRequest {
+            request: q,
+            page_token,
+        };
+        let res = client
+            .post("https://api.osv.dev/v1/query")
+            .json(&request)
+            .send()
+            .await?;
+        if res.status() == StatusCode::NOT_FOUND {
             let err = match q {
                 Request::PackageQuery {
                     version: _,
@@ -153,14 +167,13 @@ pub async fn query(q: &Request) -> Result<Option<Vec<Vulnerability>>, ApiError> 
                     format!("commit - `{}`", c)
                 }
             };
-            Err(ApiError::NotFound(err))
+            return Err(ApiError::NotFound(err));
         }
-        _ => {
-            let vulns: Response = res.json().await?;
-            match vulns {
-                Response::Vulnerabilities { vulns: vs } => Ok(Some(vs)),
-                _ => Ok(None),
-            }
+        let page: Response = res.error_for_status()?.json().await?;
+        vulns.extend(page.vulns);
+        page_token = page.next_page_token;
+        if page_token.is_none() {
+            return Ok((!vulns.is_empty()).then_some(vulns));
         }
     }
 }
@@ -266,7 +279,7 @@ pub async fn vulnerability(vuln_id: &str) -> Result<Vulnerability, ApiError> {
     if res.status() == StatusCode::NOT_FOUND {
         Err(ApiError::NotFound(vuln_id.to_string()))
     } else {
-        let vuln: Vulnerability = res.json().await?;
+        let vuln: Vulnerability = res.error_for_status()?.json().await?;
         Ok(vuln)
     }
 }
@@ -328,8 +341,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_invalid_commit() {
-        let res = query_commit("zzzz").await.unwrap();
-        assert!(res.is_none());
+        let res = query_commit("zzzz").await;
+        assert!(matches!(res, Err(ApiError::RequestFailed(_))));
     }
 
     #[tokio::test]
